@@ -51,5 +51,12 @@ sysinfo.txt
 # Crashlytics generated file
 crashlytics-build.properties
 
-# Vibe Unity command processing files (generated logs and artifacts)
+# Vibe Unity generated runtime artifacts (status, command queues, logs, project hash)
+# Keep vibe-unity-settings.json (project config) tracked; ignore everything ephemeral.
+.vibe-unity/compilation/
+.vibe-unity/compile-commands/
+.vibe-unity/compile-status/
+.vibe-unity/status/
+.vibe-unity/commands/
+.vibe-unity/**/project-hash.txt
 .vibe-commands/
