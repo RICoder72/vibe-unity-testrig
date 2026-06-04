@@ -60,3 +60,11 @@ crashlytics-build.properties
 .vibe-unity/commands/
 .vibe-unity/**/project-hash.txt
 .vibe-commands/
+
+# Vibe Unity package is provided via Packages/manifest.json (git URL) for normal
+# use. Locally it may be a junction to a working clone for development. Never track
+# its contents in the test rig (it would re-vendor a stale copy, which is the bug
+# we just removed).
+/Packages/com.ricoder.vibe-unity/
+# Vibe Unity - auto-generated script with Unix line endings
+claude-compile-check.sh
