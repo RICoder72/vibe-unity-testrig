@@ -1,5 +1,12 @@
 # Unity Compilation Detection System - Session Notes
 
+> **HISTORICAL (archived 2026-06-04).** This file documents an Aug 2025 debugging
+> session. The issues described below — `CompilationController` not initializing and
+> "0 errors even when errors exist" — were **resolved**: the controller now uses
+> `CompilationPipeline.assemblyCompilationFinished` with real `CompilerMessage[]`
+> error counting (`VibeUnityCompilationController.cs`). Kept for history only; do not
+> treat the "Current Status" / "Next Steps" below as open work.
+
 ## Current Status - Debugging Initialization 🔧
 
 **Date:** 2025-08-08  

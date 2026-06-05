@@ -1,10 +1,14 @@
 #!/bin/bash
 
 # Vibe Unity Package Test Suite
-# Run all package tests in sequence
+# Runs package tests in sequence. REQUIRES a live Unity Editor with this
+# project open (the file-watcher + compilation controller must be running);
+# without it the compile/scene tests cannot be verified and the suite fails.
+
+set -uo pipefail
 
 echo "================================================"
-echo "Vibe Unity Package Test Suite v1.5.1"
+echo "Vibe Unity Package Test Suite"
 echo "================================================"
 echo ""
 
@@ -18,7 +22,10 @@ NC='\033[0m' # No Color
 TESTS_PASSED=0
 TESTS_FAILED=0
 
-# Function to print test header
+pass() { echo -e "${GREEN}[PASS]${NC} $1"; TESTS_PASSED=$((TESTS_PASSED + 1)); }
+fail() { echo -e "${RED}[FAIL]${NC} $1"; TESTS_FAILED=$((TESTS_FAILED + 1)); }
+warn() { echo -e "${YELLOW}[WARN]${NC} $1"; }
+
 print_test_header() {
     echo ""
     echo "================================================"
@@ -26,20 +33,45 @@ print_test_header() {
     echo "================================================"
 }
 
-# Function to check test result
+# check_result <actual_exit> <expected_exit> <message>
 check_result() {
-    if [ $1 -eq $2 ]; then
-        echo -e "${GREEN}✓ PASSED${NC}: $3"
-        ((TESTS_PASSED++))
-        return 0
+    if [ "$1" -eq "$2" ]; then
+        pass "$3"
     else
-        echo -e "${RED}✗ FAILED${NC}: $3 (Expected: $2, Got: $1)"
-        ((TESTS_FAILED++))
-        return 1
+        fail "$3 (Expected exit: $2, Got: $1)"
     fi
 }
 
-# TEST 1: Valid Script Compilation
+# Always clean up generated test artifacts, even on early exit.
+cleanup_artifacts() {
+    rm -f Assets/Scripts/TestValidScript.cs Assets/Scripts/TestValidScript.cs.meta
+    rm -f Assets/Scripts/TestErrorScript.cs Assets/Scripts/TestErrorScript.cs.meta
+    rm -f Assets/Scenes/TestUIScene.unity Assets/Scenes/TestUIScene.unity.meta
+    rm -f .vibe-unity/commands/test-ui-scene.json
+    rm -rf .vibe-unity/commands/processed/*test-ui-scene* 2>/dev/null
+}
+trap cleanup_artifacts EXIT
+
+# --- Preflight: confirm a live Unity is reachable -------------------------
+# The suite cannot verify compilation or scene creation without Unity running.
+# We treat absence as a hard failure rather than silently "passing".
+print_test_header "0" "Preflight - Unity availability"
+UNITY_AVAILABLE=0
+if command -v powershell.exe >/dev/null 2>&1; then
+    if powershell.exe -NoProfile -Command "exit ((Get-Process -Name 'Unity' -ErrorAction SilentlyContinue | Measure-Object).Count -gt 0 ? 0 : 1)" >/dev/null 2>&1; then
+        UNITY_AVAILABLE=1
+    fi
+elif pgrep -x Unity >/dev/null 2>&1; then
+    UNITY_AVAILABLE=1
+fi
+if [ "$UNITY_AVAILABLE" -eq 1 ]; then
+    pass "Unity Editor process detected"
+else
+    fail "No Unity Editor detected - compile/scene tests below cannot be verified"
+    warn "Open this project in Unity and re-run; the suite is not a valid release gate without it."
+fi
+
+# --- TEST 1: Valid Script Compilation -------------------------------------
 print_test_header "1" "Valid Script Compilation"
 
 echo "Creating valid test script..."
@@ -58,20 +90,21 @@ EOF
 
 echo "Running compilation check..."
 ./claude-compile-check.sh
-EXIT_CODE=$?
-check_result $EXIT_CODE 0 "Valid script should compile without errors"
+check_result $? 0 "Valid script should compile without errors"
 
 echo "Checking compilation status file..."
 if [ -f .vibe-unity/status/compilation.json ]; then
-    STATUS=$(cat .vibe-unity/status/compilation.json | grep -o '"status":"[^"]*"' | cut -d'"' -f4)
+    STATUS=$(grep -o '"status":"[^"]*"' .vibe-unity/status/compilation.json | cut -d'"' -f4)
     if [ "$STATUS" = "complete" ]; then
-        echo -e "${GREEN}✓${NC} Compilation status shows 'complete'"
+        pass "Compilation status shows 'complete'"
     else
-        echo -e "${YELLOW}⚠${NC} Compilation status: $STATUS"
+        fail "Compilation status is '$STATUS' (expected 'complete')"
     fi
+else
+    fail "Compilation status file not found"
 fi
 
-# TEST 2: Script with Compilation Error
+# --- TEST 2: Script with Compilation Error --------------------------------
 print_test_header "2" "Script with Compilation Error"
 
 echo "Creating script with intentional error..."
@@ -89,10 +122,12 @@ EOF
 
 echo "Running compilation check..."
 ./claude-compile-check.sh 2>/dev/null
-EXIT_CODE=$?
-check_result $EXIT_CODE 1 "Script with errors should fail compilation"
+check_result $? 1 "Script with errors should fail compilation"
 
-# TEST 3: Scene Creation with UI Elements
+# Remove the error script before the scene test so it doesn't block later compiles.
+rm -f Assets/Scripts/TestErrorScript.cs Assets/Scripts/TestErrorScript.cs.meta
+
+# --- TEST 3: Scene Creation with UI Elements ------------------------------
 print_test_header "3" "Scene Creation with UI Elements"
 
 echo "Creating test scene JSON command..."
@@ -100,98 +135,55 @@ mkdir -p .vibe-unity/commands
 cat > .vibe-unity/commands/test-ui-scene.json << 'EOF'
 {
   "commands": [
-    {
-      "action": "create-scene",
-      "name": "TestUIScene",
-      "path": "Assets/Scenes"
-    },
-    {
-      "action": "add-canvas",
-      "name": "MainCanvas"
-    },
-    {
-      "action": "add-button",
-      "name": "TestButton",
-      "parent": "MainCanvas",
-      "text": "Click Me"
-    }
+    { "action": "create-scene", "name": "TestUIScene", "path": "Assets/Scenes" },
+    { "action": "add-canvas", "name": "MainCanvas" },
+    { "action": "add-button", "name": "TestButton", "parent": "MainCanvas", "text": "Click Me" }
   ]
 }
 EOF
 
-echo "Waiting for Unity to process command (3 seconds)..."
-sleep 3
+echo "Waiting for Unity to process command (up to 15s)..."
+LOG=.vibe-unity/commands/logs/latest.log
+SCENE=Assets/Scenes/TestUIScene.unity
+scene_status="TIMEOUT"
+for _ in $(seq 1 15); do
+    if [ -f "$LOG" ] && grep -q "SUCCESS" "$LOG" 2>/dev/null; then scene_status="SUCCESS"; break; fi
+    if [ -f "$LOG" ] && grep -q "FAILURE" "$LOG" 2>/dev/null; then scene_status="FAILURE"; break; fi
+    sleep 1
+done
 
-echo "Checking results..."
-if [ -f .vibe-unity/commands/logs/latest.log ]; then
-    if grep -q "SUCCESS" .vibe-unity/commands/logs/latest.log 2>/dev/null; then
-        echo -e "${GREEN}✓ PASSED${NC}: Scene creation logged as SUCCESS"
-        ((TESTS_PASSED++))
-    elif grep -q "FAILURE" .vibe-unity/commands/logs/latest.log 2>/dev/null; then
-        echo -e "${RED}✗ FAILED${NC}: Scene creation had errors"
-        echo "Error details:"
-        grep -A5 "❌" .vibe-unity/commands/logs/latest.log 2>/dev/null || echo "Check log for details"
-        ((TESTS_FAILED++))
-    else
-        echo -e "${YELLOW}⚠ WARNING${NC}: Could not determine scene creation status"
-        echo "Log content preview:"
-        tail -10 .vibe-unity/commands/logs/latest.log 2>/dev/null
-    fi
+case "$scene_status" in
+    SUCCESS) pass "Scene creation logged SUCCESS" ;;
+    FAILURE)
+        fail "Scene creation logged FAILURE"
+        grep -A5 "FAIL" "$LOG" 2>/dev/null | sed 's/^/    /'
+        ;;
+    *)
+        fail "Scene creation not confirmed within timeout (Unity not processing commands?)"
+        [ -f "$LOG" ] && { echo "Last log lines:"; tail -10 "$LOG" | sed 's/^/    /'; } || echo "    (no log file produced)"
+        ;;
+esac
+
+if [ -f "$SCENE" ]; then
+    pass "Scene file created on disk"
 else
-    echo -e "${YELLOW}⚠ WARNING${NC}: Log file not found - Unity may not be running or commands not processed"
-    echo "Checking processed directory for logs..."
-    ls -la .vibe-unity/commands/processed/*test-ui-scene* 2>/dev/null || echo "No processed files found"
+    fail "Scene file not found on disk ($SCENE)"
 fi
 
-if [ -f Assets/Scenes/TestUIScene.unity ]; then
-    echo -e "${GREEN}✓${NC} Scene file created successfully"
-else
-    echo -e "${YELLOW}⚠${NC} Scene file not found - Unity may need to be open"
-fi
-
-# TEST 4: Cleanup Test Files
-print_test_header "4" "Cleanup Test Files"
-
-echo "Removing test scripts..."
-rm -f Assets/Scripts/TestValidScript.cs
-rm -f Assets/Scripts/TestValidScript.cs.meta
-rm -f Assets/Scripts/TestErrorScript.cs
-rm -f Assets/Scripts/TestErrorScript.cs.meta
-
-echo "Removing test scene..."
-rm -f Assets/Scenes/TestUIScene.unity
-rm -f Assets/Scenes/TestUIScene.unity.meta
-
-echo "Cleaning up test commands..."
-rm -f .vibe-unity/commands/test-ui-scene.json
-rm -rf .vibe-unity/commands/processed/*test-ui-scene*
-rm -f .vibe-unity/commands/logs/latest.log 2>/dev/null
-
-echo "Verifying cleanup..."
-REMAINING=$(find Assets -name "Test*" -type f 2>/dev/null | wc -l)
-if [ $REMAINING -eq 0 ]; then
-    echo -e "${GREEN}✓ PASSED${NC}: All test files cleaned up"
-    ((TESTS_PASSED++))
-else
-    echo -e "${RED}✗ FAILED${NC}: $REMAINING test files still remain"
-    ((TESTS_FAILED++))
-    find Assets -name "Test*" -type f 2>/dev/null
-fi
-
-# Final Summary
+# --- Final Summary --------------------------------------------------------
 echo ""
 echo "================================================"
 echo "TEST SUMMARY"
 echo "================================================"
-echo -e "Tests Passed: ${GREEN}$TESTS_PASSED${NC}"
-echo -e "Tests Failed: ${RED}$TESTS_FAILED${NC}"
+echo -e "Tests Passed: ${GREEN}${TESTS_PASSED}${NC}"
+echo -e "Tests Failed: ${RED}${TESTS_FAILED}${NC}"
 
-if [ $TESTS_FAILED -eq 0 ]; then
+if [ "$TESTS_FAILED" -eq 0 ]; then
     echo ""
-    echo -e "${GREEN}✓ All tests passed! Package is ready for release.${NC}"
+    echo -e "${GREEN}All tests passed. Package behaves correctly in this environment.${NC}"
     exit 0
 else
     echo ""
-    echo -e "${RED}✗ Some tests failed. Please fix issues before release.${NC}"
+    echo -e "${RED}Some tests failed. Do not release until resolved.${NC}"
     exit 1
 fi
